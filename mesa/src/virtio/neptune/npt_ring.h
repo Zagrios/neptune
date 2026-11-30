@@ -21,28 +21,55 @@
 #include "util/futex.h"
 
 /*
- * Shmem layout (64-byte aligned):
+ * Shmem layout.  128 bytes apart: the cache lines of Apple silicon are
+ * that long, and the host stores head after every command it decodes, on
+ * the line the guest stores tail in if they are 64 bytes apart.
  *   0:   head (host writes, guest reads)
- *   64:  tail (guest writes, host reads)
- *   128: status (host writes, guest reads; NPT_RING_STATUS_*_BIT)
- *   192: circular buffer
- *   192 + buffer_size: extra region
+ *   128: tail (guest writes, host reads)
+ *   256: status (host writes, guest reads; NPT_RING_STATUS_*_BIT)
+ *   384: circular buffer
+ *   384 + buffer_size: extra region
  */
+
+/*
+ * Submission without a lock: reserve, copy, commit, publish.
+ *
+ * A submitter takes its bytes of the ring and a ticket with one
+ * compare-and-swap of ring->rsv, copies its command there, and marks the
+ * ticket's slot finished.  Then whoever can take pub_lock (a try-lock:
+ * nobody waits for it) moves tail past every finished ticket in a row.
+ *
+ * The host decodes in the order of the reservations.  A call that
+ * returned before another began reserved before it, so this is the order
+ * a lock around the whole submission gives, between threads too; only the
+ * moment tail shows it to the host can be later, when a thread that
+ * reserved earlier is still copying.  So everything that asks "what was
+ * submitted so far" must ask rsv (npt_ring_seqno_now), never tail.
+ *
+ * No submission is left unpublished: a submitter that fails the try-lock
+ * marked its slot before it tried, and the holder looks at the next slot
+ * again after it unlocked.  Both sides have a full fence between their
+ * store and their load.
+ *
+ * ring->lock remains for what is more than one step: the upload shmem, a
+ * fresh reply shmem's roundtrip, and the deferred doorbell of those.
+ */
+#define NPT_RING_SLOTS 4096u
 
 /*
  * Ring lock: bounded test-and-test-and-set spin, then futex park.
  *
- * The common critical section is tens of instructions (space check +
- * two bounded memcpys + tail publish) and every recording thread takes
- * the lock for every wire command -- hundreds of thousands of
- * acquisitions per second.  A kernel-arbitrated mutex convoys at that
- * rate: each contended handoff parks and wakes a thread, and under x64
- * emulation that cost dominates the submit path (measured on CP2077:
+ * Only what is more than one step of a submission takes it (see above);
+ * under the profiler (NPT_DEBUG=profile) every submission does, and the
+ * profile's counts are written under it.  A kernel-arbitrated mutex
+ * convoys when submissions contend: each contended handoff parks and
+ * wakes a thread, and under x64 emulation that cost dominates the submit
+ * path (measured on CP2077, when every submission took the lock:
  * per-submit 600 ns at 4 vCPUs -> 2.6 us at 8 vCPUs, fps 54 -> 14).
  * The spin phase resolves those handoffs in user space.
  *
  * The lock is NOT bounded-hold, so spinning cannot be the last resort:
- * the holder can sit in npt_ring_wait_space's escalating-sleep backoff
+ * the holder can sit in npt_ring_reserve's escalating-sleep backoff
  * (ring full), an upload-drain or virtqueue-seqno wait, or be
  * descheduled (vCPU preemption).  Guest vCPUs share host cores with
  * the render server, so unbounded spinning steals CPU from the very
@@ -175,19 +202,33 @@ struct npt_ring {
    void *buffer;
    void *extra;
 
-   uint32_t cur;
+   /* Finished tickets: (ticket + 1) << 32 | the cursor after its bytes. */
+   _Atomic uint64_t *slots;
+
+   char pad0[128];
+   /* ticket << 32 | cursor (the bytes reserved so far, free running).
+    * head_seen and pub_seen are what head and pub_ticket were when a
+    * submitter last looked: older values only make it look again. */
+   _Atomic uint64_t rsv;
+   _Atomic uint32_t head_seen;
+   _Atomic uint32_t pub_seen;
+   char pad1[128];
+   /* pub_ticket and tail are stored under pub_lock. */
+   _Atomic uint32_t pub_lock;
+   _Atomic uint32_t pub_ticket;
+   char pad2[128];
 
    struct npt_ring_lock lock;
 
    /* Rate-limit idle notifications: only notify if
     * NPT_RING_IDLE_TIMEOUT_NS elapsed since the last one, to avoid
     * EXECBUFFER round-trips when the host is briefly idle. */
-   int64_t last_notify;
-   int64_t next_notify;
+   _Atomic int64_t last_notify;
+   _Atomic int64_t next_notify;
 
-   /* Set under lock when a submit finds the host IDLE; the doorbell
-    * itself (a kernel escape through the renderer) fires after the
-    * lock is dropped.  Lock-held waits on host progress must flush it
+   /* Set under lock when a submit that holds it finds the host IDLE; the
+    * doorbell itself (a kernel escape through the renderer) fires after
+    * the lock is dropped.  Lock-held waits on host progress must flush it
     * first or a parked host never wakes to make that progress. */
    bool notify_pending;
 
@@ -299,15 +340,14 @@ uint32_t
 npt_ring_wait_seqno(struct npt_ring *ring, uint32_t seqno);
 
 /* The seqno `head` must reach for everything submitted on this ring so
- * far to have been decoded.  Sampled without ring->lock: `cur` only
- * advances, so a value racing a concurrent submitter names a later point
- * in the same stream, never an earlier one.  Relaxed read of a
- * non-atomic field; volatile suppresses MSVC's load-hoisting without
- * requiring full atomic semantics (as in npt_ring_seqno_status). */
+ * far to have been decoded.  The cursor only advances, so a value racing
+ * a concurrent submitter names a later point in the same stream, never an
+ * earlier one. */
 static inline uint32_t
 npt_ring_seqno_now(const struct npt_ring *ring)
 {
-   return *(const volatile uint32_t *)&ring->cur;
+   return (uint32_t)atomic_load_explicit(
+      (_Atomic uint64_t *)&ring->rsv, memory_order_acquire);
 }
 
 /*
