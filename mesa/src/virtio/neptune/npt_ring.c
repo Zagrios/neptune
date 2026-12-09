@@ -352,8 +352,9 @@ npt_ring_upload_release_oneshot_locked(struct npt_ring *ring, bool wait);
  * requests its own notify -- a redundant wake at worst, never a
  * missed one.
  *
- * Every locked submit ends here, so a one-shot upload shmem goes at
- * the first submit after the host has read it. */
+ * Every locked submit ends here, and while a one-shot upload shmem is
+ * alive every submit takes the lock (lock_wanted), so it goes at the
+ * first submit after the host has read it. */
 static void
 npt_ring_unlock_and_notify(struct npt_ring *ring)
 {
@@ -448,17 +449,15 @@ npt_ring_publish_and_notify(struct npt_ring *ring, bool locked)
       npt_ring_notify(ring);
 }
 
-/* Reserve `size` bytes and a ticket, waiting for the host to make room.
- * False when the ring is dead.  The caller commits what it reserved
- * without waiting for anything in between. */
+/* Reserve `size` bytes and a ticket if the ring has room for them now. */
 static bool
-npt_ring_reserve(struct npt_ring *ring, uint32_t size, bool locked,
-                 uint32_t *out_cur, uint32_t *out_ticket)
+npt_ring_try_reserve(struct npt_ring *ring, uint32_t size,
+                     uint32_t *out_cur, uint32_t *out_ticket)
 {
    assert(size <= ring->buffer_size);
 
    uint64_t rsv = atomic_load_explicit(&ring->rsv, memory_order_relaxed);
-   uint32_t iter = 0;
+   bool looked = false;
    for (;;) {
       const uint32_t cur = (uint32_t)rsv;
       const uint32_t ticket = (uint32_t)(rsv >> 32);
@@ -473,14 +472,14 @@ npt_ring_reserve(struct npt_ring *ring, uint32_t size, bool locked,
          if (atomic_compare_exchange_weak_explicit(
                 &ring->rsv, &rsv, next, memory_order_acq_rel,
                 memory_order_relaxed)) {
-            if (iter && locked)
-               npt_profile_record_full_wait(&ring->profile, iter);
             *out_cur = cur;
             *out_ticket = ticket;
             return true;
          }
          continue;
       }
+      if (looked)
+         return false;
 
       /* Look again.  rsv is read after head and pub_ticket, so that it is
        * not behind them. */
@@ -490,30 +489,57 @@ npt_ring_reserve(struct npt_ring *ring, uint32_t size, bool locked,
       atomic_store_explicit(&ring->head_seen, head, memory_order_release);
       atomic_store_explicit(&ring->pub_seen, pub, memory_order_release);
       rsv = atomic_load_explicit(&ring->rsv, memory_order_acquire);
-      if ((uint32_t)rsv + size - head <= ring->buffer_size &&
-          (uint32_t)(rsv >> 32) - pub < NPT_RING_SLOTS)
-         continue;
+      looked = true;
+   }
+}
 
-      /* Full ring + parked host can only converge if the host wakes. */
-      if (iter == 0) {
-         npt_ring_publish_and_notify(ring, locked);
-         if (locked)
-            npt_ring_flush_notify_locked(ring);
-      }
+/* Caller holds ring->lock.  Reserve `size` bytes and a ticket, waiting for
+ * the host to make room; while this waits, lock_wanted queues every other
+ * submission behind it on the lock.  False when the ring is dead.  The
+ * caller commits what it reserved without waiting for anything in
+ * between. */
+static bool
+npt_ring_reserve_locked(struct npt_ring *ring, uint32_t size,
+                        uint32_t *out_cur, uint32_t *out_ticket)
+{
+   if (likely(npt_ring_try_reserve(ring, size, out_cur, out_ticket)))
+      return true;
+
+   atomic_fetch_add_explicit(&ring->lock_wanted, 1, memory_order_relaxed);
+   /* Full ring + parked host can only converge if the host wakes. */
+   npt_ring_publish_and_notify(ring, true);
+   npt_ring_flush_notify_locked(ring);
+
+   uint32_t iter = 0;
+   bool ok;
+   for (;;) {
       /* Wait with adaptive backoff -- raw thrd_yield burns CPU when the
        * host falls behind. */
-      if (npt_ring_load_status(ring) & NPT_RING_STATUS_FATAL_BIT)
-         return false;
-      if (npt_ring_renderer_lost(ring, iter))
-         return false;
-      if (iter && (iter & 0x7fff) == 0)
+      if ((npt_ring_load_status(ring) & NPT_RING_STATUS_FATAL_BIT) ||
+          npt_ring_renderer_lost(ring, iter)) {
+         ok = false;
+         break;
+      }
+      if (iter && (iter & 0x7fff) == 0) {
+         const uint64_t rsv =
+            atomic_load_explicit(&ring->rsv, memory_order_relaxed);
          npt_log("reserve: ring %llu size=%u head=%u tail=%u cur=%u ticket=%u published=%u iter=%u",
-                 (unsigned long long)ring->id, size, head,
+                 (unsigned long long)ring->id, size, npt_ring_load_head(ring),
                  atomic_load_explicit(ring->tail, memory_order_acquire),
-                 (uint32_t)rsv, (uint32_t)(rsv >> 32), pub, iter);
+                 (uint32_t)rsv, (uint32_t)(rsv >> 32),
+                 atomic_load_explicit(&ring->pub_ticket, memory_order_relaxed),
+                 iter);
+      }
       npt_ring_relax(ring, &iter);
-      rsv = atomic_load_explicit(&ring->rsv, memory_order_relaxed);
+      if (npt_ring_try_reserve(ring, size, out_cur, out_ticket)) {
+         ok = true;
+         break;
+      }
    }
+   atomic_fetch_sub_explicit(&ring->lock_wanted, 1, memory_order_relaxed);
+   if (ok)
+      npt_profile_record_full_wait(&ring->profile, iter);
+   return ok;
 }
 
 /* Wrap-aware write of `size` bytes from `data` starting at `cur`. */
@@ -543,8 +569,19 @@ npt_ring_push(struct npt_ring *ring, const void *a, uint32_t a_size,
               uint32_t *out_seqno)
 {
    uint32_t cur, ticket;
-   if (!npt_ring_reserve(ring, a_size + b_size, locked, &cur, &ticket))
-      return false;
+   if (locked) {
+      if (!npt_ring_reserve_locked(ring, a_size + b_size, &cur, &ticket))
+         return false;
+   } else if (atomic_load_explicit(&ring->lock_wanted,
+                                   memory_order_relaxed) ||
+              !npt_ring_try_reserve(ring, a_size + b_size, &cur, &ticket)) {
+      /* Full, or a submission waits under the lock: queue behind it. */
+      npt_ring_lock_acquire(&ring->lock);
+      const bool ok = npt_ring_push(ring, a, a_size, b, b_copy, b_size, true,
+                                    out_seqno);
+      npt_ring_unlock_and_notify(ring);
+      return ok;
+   }
 
    npt_ring_write_buffer_at(ring, cur, a, a_size);
    if (b_copy)
@@ -967,6 +1004,7 @@ npt_ring_upload_release_oneshot_locked(struct npt_ring *ring, bool wait)
    }
    npt_renderer_shmem_unref(ring->renderer, ring->upload_oneshot);
    ring->upload_oneshot = NULL;
+   atomic_fetch_sub_explicit(&ring->lock_wanted, 1, memory_order_relaxed);
 }
 
 /* Caller holds ring->lock.  A command larger than NPT_RING_UPLOAD_MAX_SIZE
@@ -983,6 +1021,7 @@ npt_ring_upload_oneshot_locked(struct npt_ring *ring, uint64_t size,
                                                     (size_t)size);
    if (!ring->upload_oneshot)
       return NULL;
+   atomic_fetch_add_explicit(&ring->lock_wanted, 1, memory_order_relaxed);
    /* Nothing names it yet; npt_ring_upload_submitted_locked moves this
     * past the EXECUTE that does. */
    ring->upload_oneshot_seqno = npt_ring_seqno_now(ring);
@@ -1546,6 +1585,12 @@ npt_ring_create(struct npt_device *device,
                  : "no -- watchdog ALIVE-clear disabled");
    }
 
+   atomic_store_explicit(&ring->rsv, 0, memory_order_relaxed);
+   atomic_store_explicit(&ring->head_seen, 0, memory_order_relaxed);
+   atomic_store_explicit(&ring->pub_seen, 0, memory_order_relaxed);
+   atomic_store_explicit(&ring->lock_wanted, 0, memory_order_relaxed);
+   atomic_store_explicit(&ring->pub_lock, 0, memory_order_relaxed);
+   atomic_store_explicit(&ring->pub_ticket, 0, memory_order_relaxed);
    npt_ring_lock_init(&ring->lock);
 
    npt_shmem_pool_init(&ring->reply_pool, NPT_RING_REPLY_POOL_MIN_SIZE);

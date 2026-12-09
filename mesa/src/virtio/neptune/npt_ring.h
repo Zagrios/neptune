@@ -2,10 +2,10 @@
  * Copyright 2026 Turing Software LLC
  * SPDX-License-Identifier: MIT
  *
- * Guest-side ring buffer.  Single-producer (guest writes tail) /
- * single-consumer (host writes head) circular buffer over a shmem
- * blob.  Used for the primary ring, per-instance (DC, swapchain)
- * rings, and TLS rings.
+ * Guest-side ring buffer.  Multi-producer (guest threads reserve and
+ * write, one of them at a time stores tail) / single-consumer (host
+ * writes head) circular buffer over a shmem blob.  Used for the primary
+ * ring, per-instance (DC, swapchain) rings, and TLS rings.
  */
 
 #ifndef NPT_RING_H
@@ -52,7 +52,13 @@
  * store and their load.
  *
  * ring->lock remains for what is more than one step: the upload shmem, a
- * fresh reply shmem's roundtrip, and the deferred doorbell of those.
+ * fresh reply shmem's roundtrip, and the deferred doorbell of those.  A
+ * submitter that finds the ring full also takes it, and waits for room
+ * under it.  While it waits, or while a one-shot upload shmem waits for
+ * the unlock that frees it, lock_wanted is set and every submission goes
+ * through the lock: room is handed out in order, as with a lock around
+ * the whole submission, and a large command cannot be starved by small
+ * ones that fit in what the host frees bit by bit.
  */
 #define NPT_RING_SLOTS 4096u
 
@@ -69,7 +75,7 @@
  * The spin phase resolves those handoffs in user space.
  *
  * The lock is NOT bounded-hold, so spinning cannot be the last resort:
- * the holder can sit in npt_ring_reserve's escalating-sleep backoff
+ * the holder can sit in npt_ring_reserve_locked's sleeping backoff
  * (ring full), an upload-drain or virtqueue-seqno wait, or be
  * descheduled (vCPU preemption).  Guest vCPUs share host cores with
  * the render server, so unbounded spinning steals CPU from the very
@@ -212,6 +218,8 @@ struct npt_ring {
    _Atomic uint64_t rsv;
    _Atomic uint32_t head_seen;
    _Atomic uint32_t pub_seen;
+   /* Nonzero: submissions take ring->lock (see above). */
+   _Atomic uint32_t lock_wanted;
    char pad1[128];
    /* pub_ticket and tail are stored under pub_lock. */
    _Atomic uint32_t pub_lock;
