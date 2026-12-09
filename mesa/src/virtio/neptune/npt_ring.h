@@ -27,6 +27,7 @@
  *   0:   head (host writes, guest reads)
  *   128: tail (guest writes, host reads)
  *   256: status (host writes, guest reads; NPT_RING_STATUS_*_BIT)
+ *   288: workaround flags (host writes once at create; npt_workaround.h)
  *   384: circular buffer
  *   384 + buffer_size: extra region
  */
@@ -54,8 +55,7 @@
  * ring->lock remains for what is more than one step: the upload shmem, a
  * fresh reply shmem's roundtrip, and the deferred doorbell of those.  A
  * submitter that finds the ring full also takes it, and waits for room
- * under it.  While it waits, or while a one-shot upload shmem waits for
- * the unlock that frees it, lock_wanted is set and every submission goes
+ * under it.  While it waits, lock_wanted is set and every submission goes
  * through the lock: room is handed out in order, as with a lock around
  * the whole submission, and a large command cannot be starved by small
  * ones that fit in what the host frees bit by bit.
@@ -65,13 +65,12 @@
 /*
  * Ring lock: bounded test-and-test-and-set spin, then futex park.
  *
- * Only what is more than one step of a submission takes it (see above);
- * under the profiler (NPT_DEBUG=profile) every submission does, and the
- * profile's counts are written under it.  A kernel-arbitrated mutex
- * convoys when submissions contend: each contended handoff parks and
- * wakes a thread, and under x64 emulation that cost dominates the submit
- * path (measured on CP2077, when every submission took the lock:
- * per-submit 600 ns at 4 vCPUs -> 2.6 us at 8 vCPUs, fps 54 -> 14).
+ * Only what is more than one step of a submission takes it (see above).
+ * A kernel-arbitrated mutex convoys when submissions contend: each
+ * contended handoff parks and wakes a thread, and under x64 emulation
+ * that cost dominates the submit path (measured on CP2077, when every
+ * submission took the lock: per-submit 600 ns at 4 vCPUs -> 2.6 us at
+ * 8 vCPUs, fps 54 -> 14).
  * The spin phase resolves those handoffs in user space.
  *
  * The lock is NOT bounded-hold, so spinning cannot be the last resort:
@@ -172,6 +171,7 @@ struct npt_ring_layout {
    size_t head_offset;
    size_t tail_offset;
    size_t status_offset;
+   size_t workaround_offset;
 
    size_t buffer_offset;
    size_t buffer_size;
@@ -208,9 +208,6 @@ struct npt_ring {
    void *buffer;
    void *extra;
 
-   /* Finished tickets: (ticket + 1) << 32 | the cursor after its bytes. */
-   _Atomic uint64_t *slots;
-
    char pad0[128];
    /* ticket << 32 | cursor (the bytes reserved so far, free running).
     * head_seen and pub_seen are what head and pub_ticket were when a
@@ -218,7 +215,8 @@ struct npt_ring {
    _Atomic uint64_t rsv;
    _Atomic uint32_t head_seen;
    _Atomic uint32_t pub_seen;
-   /* Nonzero: submissions take ring->lock (see above). */
+   /* Nonzero: a submitter waits for room, and submissions take ring->lock
+    * (see above). */
    _Atomic uint32_t lock_wanted;
    char pad1[128];
    /* pub_ticket and tail are stored under pub_lock. */
@@ -261,6 +259,8 @@ struct npt_ring {
     * none is alive. */
    struct npt_renderer_shmem *upload_oneshot;
    uint32_t upload_oneshot_seqno;
+   /* upload_oneshot != NULL, for the lock-free submit that frees it. */
+   _Atomic bool upload_oneshot_alive;
 
    /* buffer_size >> NPT_RING_DIRECT_ORDER. */
    uint32_t direct_size;
@@ -279,6 +279,10 @@ struct npt_ring {
 
    /* Global list of live rings for the profile dump walker. */
    struct list_head profile_head;
+
+   char pad3[128];
+   /* Finished tickets: (ticket + 1) << 32 | the cursor after its bytes. */
+   _Atomic uint64_t slots[NPT_RING_SLOTS];
 };
 
 void
