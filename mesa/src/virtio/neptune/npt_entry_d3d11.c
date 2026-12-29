@@ -15,19 +15,17 @@
 #include "neptune-protocol/npt_protocol_client_idxgifactory.h"
 
 #ifdef __WINE__
-/* Windows' d3d11 asks dxgi.dll for the swap chain, so every swap chain of
- * a process presents through one Present.  d3d11.dll carries its own copy
- * of the swap chain code: an overlay that finds Present on a swap chain made
- * here, as the Epic Games one does, hooks a copy the game's swap chain,
- * made through dxgi.dll's factory, never calls.  Fails when dxgi.dll has no
- * factory to make it, for the caller to make it here instead. */
+/* A caller creating a probe swap chain through d3d11.dll must see the
+ * same Present implementation as a game using the DXGI factory directly.
+ * Hold one module reference for the lifetime of the returned vtables. */
 static HRESULT
 npt_d3d11_swapchain_through_dxgi(ID3D11Device *device,
                                  const DXGI_SWAP_CHAIN_DESC *desc,
                                  IDXGISwapChain **out)
 {
-   /* Never freed: the swap chain's methods live in it. */
-   HMODULE dxgi = LoadLibraryA("dxgi.dll");
+   static _Atomic int state;
+   static HMODULE dxgi;
+   NPT_CALL_ONCE(state, dxgi = LoadLibraryA("dxgi.dll"));
    if (!dxgi)
       return NPT_E_NOTIMPL;
    HRESULT (WINAPI *create_factory)(REFIID, void **) =
@@ -330,7 +328,7 @@ npt_d3d11_create_device_and_swap_chain_internal(IDXGIAdapter *pAdapter,
       sc_hr = npt_d3d11_swapchain_through_dxgi(device_wrapper, pSwapChainDesc,
                                                 &sc_wrapper);
 #endif
-      if (NPT_FAILED(sc_hr))
+      if (sc_hr == NPT_E_NOTIMPL)
          sc_hr = npt_guest_swapchain_create_legacy(
             device_wrapper, pSwapChainDesc, NULL, (void **)&sc_wrapper);
       /* E_NOTIMPL = no guest presentation backend (native Win32):
