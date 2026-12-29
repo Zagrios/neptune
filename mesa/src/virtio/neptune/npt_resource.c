@@ -455,11 +455,41 @@ tex_aux(const struct npt_d3d11_texture *t)
    return t ? ((struct npt_com_base *)t)->aux : NULL;
 }
 
+#ifdef __WINE__
+void
+npt_d3d11_shared_texture_unref(struct npt_device *dev,
+                               struct npt_d3d11_shared_texture *shared)
+{
+   mtx_lock(&dev->wrapper_cache.mutex);
+   if (--shared->users) {
+      mtx_unlock(&dev->wrapper_cache.mutex);
+      return;
+   }
+   if (shared->token) {
+      struct npt_d3d11_shared_texture **link = &dev->shared_textures;
+      while (*link != shared)
+         link = &(*link)->next;
+      *link = shared->next;
+   }
+   mtx_unlock(&dev->wrapper_cache.mutex);
+
+   if (shared->token)
+      npt_com_send_release(dev, shared->token);
+   free(shared);
+}
+#endif
+
 static void
 npt_d3d11_texture_aux_destroy(void *aux_raw)
 {
    struct npt_d3d11_texture_aux *aux = aux_raw;
    npt_d3d_map_ring_fini(&aux->map_ring);
+#ifdef __WINE__
+   if (aux->shared) {
+      npt_d3d11_shared_texture_unref(aux->com->base.device, aux->shared);
+      npt_com_unhold(aux->com->base.parent);
+   }
+#endif
    free(aux);
 }
 

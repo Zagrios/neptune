@@ -265,6 +265,25 @@ npt_object_type_is_compatible(npt_object_type actual,
           npt_object_type_has_ancestor(expected, actual);
 }
 
+/* A second ring may drop the export while OpenSharedResource runs. Pin
+ * the exact texture under the table lock, then do the import without it. */
+void *
+npt_context_acquire_texture2d(struct npt_context *ctx, uint64_t id)
+{
+   mtx_lock(&ctx->object_mutex);
+   const struct hash_entry *entry =
+      _mesa_hash_table_search(ctx->object_table, &id);
+   const struct npt_object *obj = entry ? entry->data : NULL;
+   void *texture = NULL;
+   if (obj && npt_object_type_has_ancestor(obj->type,
+                                            NPT_OBJECT_TYPE_ID3D11TEXTURE2D)) {
+      texture = obj->host_ptr;
+      npt_com_add_ref(texture);
+   }
+   mtx_unlock(&ctx->object_mutex);
+   return texture;
+}
+
 /* Callers pick an API family with this for an id that is legitimately
  * either one, so a mismatch is an expected answer rather than a violation
  * to diagnose. */

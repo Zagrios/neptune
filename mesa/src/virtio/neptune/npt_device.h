@@ -114,6 +114,11 @@ struct npt_device {
     * one path that consumes it (skip an INFINITE thread join that can
     * stall on a server-side-closed X11 connection). */
    _Atomic bool shutting_down;
+
+#ifdef __WINE__
+   /* Exported D3D11 allocations, under wrapper_cache.mutex. */
+   struct npt_d3d11_shared_texture *shared_textures;
+#endif
 };
 
 /*

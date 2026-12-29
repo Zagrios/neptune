@@ -12,7 +12,7 @@
  * pointers.  Initialised once at startup, read-only thereafter. */
 extern struct npt_dispatch_toplevel_overrides npt_toplevel_overrides;
 
-/* Shared-HANDLE rejection.  Each table sets only the shared-HANDLE
+/* Shared-HANDLE policy.  Each table sets only the shared-HANDLE
  * methods; default dispatch handles the rest. */
 extern struct npt_dispatch_idxgiresource_overrides npt_idxgiresource_overrides;
 extern struct npt_dispatch_idxgiresource1_overrides npt_idxgiresource1_overrides;

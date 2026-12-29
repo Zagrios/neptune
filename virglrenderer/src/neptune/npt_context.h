@@ -383,6 +383,11 @@ npt_context_lookup_object(struct npt_context *ctx,
                           uint64_t id,
                           npt_object_type expected);
 
+/* Returns a retained texture from this context, or NULL for a stale id
+ * or any other object type. Release with npt_com_release. */
+void *
+npt_context_acquire_texture2d(struct npt_context *ctx, uint64_t id);
+
 /* COM_RELEASE coordination: drop the feedback entry (if any), unmap
  * the object_table entry, then drop the host-library ref via
  * IUnknown::Release.  Stray RELEASE on an unregistered id is silent. */

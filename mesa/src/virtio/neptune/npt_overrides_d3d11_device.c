@@ -35,6 +35,8 @@ static void npt_d3d11_device_aux_init(struct npt_com_base *com,
                                       struct npt_device *dev, uint64_t host_id);
 
 #include "neptune-protocol/npt_protocol_client_id3d11device.h"
+#include "neptune-protocol/npt_protocol_client_id3d11texture2d.h"
+#include "neptune-protocol/npt_protocol_client_idxgiresource.h"
 #include "neptune-protocol/npt_protocol_guest_id3d11device.h"
 #include "neptune-protocol/npt_protocol_defs.h"
 
@@ -198,6 +200,20 @@ npt_upload_texture_initial_data(struct npt_device *dev,
    }
 }
 
+#ifdef __WINE__
+static void
+attach_shared_texture(struct npt_com_base *texture,
+                      struct npt_d3d11_shared_texture *shared)
+{
+   /* A DXGI interface keeps its texture alive even after the last public
+    * D3D11 reference drops the normal parent hold. GetDevice must still
+    * be able to return the same device after a round trip through DXGI. */
+   npt_com_hold(texture->base.parent);
+   struct npt_d3d11_texture_aux *aux = texture->aux;
+   aux->shared = shared;
+}
+#endif
+
 /* Shared post-Create for CreateTexture{1,2,3}D{,1}; only the desc-fill
  * differs.  out_resource=NULL = MSDN validation-only path. */
 static void
@@ -226,8 +242,21 @@ finish_create_texture(void *self,
    struct npt_d3d11_texture *t = (struct npt_d3d11_texture *)
       npt_com_get_or_wrap_or_release(dev, iid, raw_id,
                                      (struct npt_com_base *)self);
-   if (t && npt_d3d11_texture_cast(t))
+   if (t && npt_d3d11_texture_cast(t)) {
       npt_d3d11_texture_set_desc(t, desc);
+#ifdef __WINE__
+      if ((iid == &NPT_IID_ID3D11Texture2D ||
+           iid == &NPT_IID_ID3D11Texture2D1) &&
+          desc->misc_flags == D3D11_RESOURCE_MISC_SHARED) {
+         struct npt_d3d11_shared_texture *shared = calloc(1, sizeof(*shared));
+         if (shared) {
+            shared->desc = *desc;
+            shared->users = 1;
+            attach_shared_texture((struct npt_com_base *)t, shared);
+         }
+      }
+#endif
+   }
    if (out_resource) {
       *out_resource = t;
    } else if (t) {
@@ -610,9 +639,188 @@ dev_GetDeviceRemovedReason_override(void *self)
    return npt_id3d11device_default_GetDeviceRemovedReason(self);
 }
 
+#ifdef __WINE__
+static struct npt_d3d11_shared_texture *
+shared_texture(struct npt_com_base *texture)
+{
+   if (!npt_d3d11_texture_cast(texture))
+      return NULL;
+   struct npt_d3d11_texture_aux *aux = texture->aux;
+   return aux->shared;
+}
+
+/* Query sibling interfaces on the owning texture. An alias of an alias
+ * would retain only its immediate parent, leaving its borrowed texture
+ * state dangling when the owner dies. Keep a public reference during QI
+ * so the owner's interface cache is drained even if only DXGI survived. */
+static HRESULT
+query_texture(struct npt_com_base *texture, REFIID iid, void **out)
+{
+   const struct npt_id3d11texture2d_client_vtbl *v = (const void *)texture->lpVtbl;
+   npt_com_default_addref(texture);
+   HRESULT hr = v->QueryInterface(texture, iid, out);
+   npt_com_default_release(texture);
+   return hr;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+texture2d1_QueryInterface_override(void *self, REFIID iid, void **out)
+{
+   struct npt_com_base *parent = ((struct npt_com_base *)self)->base.parent;
+   if (iid && shared_texture(parent) &&
+       !npt_guid_equal(iid, &NPT_IID_ID3D11Texture2D1))
+      return query_texture(parent, iid, out);
+   return npt_id3d11texture2d1_default_QueryInterface(self, iid, out);
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+resource_QueryInterface_override(void *self, REFIID iid, void **out)
+{
+   struct npt_com_base *resource = self;
+   struct npt_com_base *texture = resource->base.parent;
+   const bool version1 =
+      resource->lpVtbl == (const void **)&npt_idxgiresource1_default_vtbl_storage;
+
+   /* Keep the inherited DXGI interfaces on this wrapper. IUnknown belongs
+    * to the texture, so every interface reports the same COM identity. */
+   if (iid && shared_texture(texture) &&
+       !npt_guid_equal(iid, &NPT_IID_IDXGIObject) &&
+       !npt_guid_equal(iid, &NPT_IID_IDXGIDeviceSubObject) &&
+       !npt_guid_equal(iid, &NPT_IID_IDXGIResource) &&
+       !(version1 && npt_guid_equal(iid, &NPT_IID_IDXGIResource1)))
+      return query_texture(texture, iid, out);
+   if (version1)
+      return npt_idxgiresource1_default_QueryInterface(self, iid, out);
+   return npt_idxgiresource_default_QueryInterface(self, iid, out);
+}
+
+/* Keep the device identity that created or imported this texture. Other
+ * textures (e.g. swap chain buffers) need the normal GetDevice path. */
+static void NPT_STDMETHODCALLTYPE
+shared_texture_GetDevice(void *self, ID3D11Device **out)
+{
+   struct npt_com_base *texture = self;
+   if (!out)
+      return;
+   if (!texture->aux_destroy && shared_texture(texture->base.parent))
+      texture = texture->base.parent;
+   if (shared_texture(texture)) {
+      npt_com_default_addref(texture->base.parent);
+      *out = (ID3D11Device *)texture->base.parent;
+      return;
+   }
+   npt_id3d11devicechild_default_GetDevice(self, out);
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+resource_GetSharedHandle_override(void *self, HANDLE *out)
+{
+   if (!out)
+      return NPT_E_INVALIDARG;
+   *out = (HANDLE)0;
+   struct npt_com_base *texture = ((struct npt_com_base *)self)->base.parent;
+   struct npt_d3d11_shared_texture *shared = shared_texture(texture);
+   if (!shared)
+      return NPT_E_INVALIDARG;
+
+   struct npt_device *dev = texture->base.device;
+   mtx_lock(&dev->wrapper_cache.mutex);
+   uint32_t token = shared->token;
+   mtx_unlock(&dev->wrapper_cache.mutex);
+   if (!token) {
+      /* A private id keeps the host allocation alive even when only
+       * IDXGIResource survives. The guest never sees a native handle.
+       * Some callers pass legacy tokens through a DWORD. */
+      uint64_t id = npt_com_allocate_next_id();
+      if (!id || id > INT32_MAX)
+         return NPT_E_OUTOFMEMORY;
+      HRESULT hr = npt_dispatch_com_query_interface(
+         dev->ring, texture->base.id, &NPT_IID_ID3D11Texture2D, id);
+      if (NPT_FAILED(hr))
+         return hr;
+      mtx_lock(&dev->wrapper_cache.mutex);
+      if (!shared->token) {
+         shared->token = (uint32_t)id;
+         shared->next = dev->shared_textures;
+         dev->shared_textures = shared;
+      }
+      token = shared->token;
+      mtx_unlock(&dev->wrapper_cache.mutex);
+      if (token != id)
+         npt_com_send_release(dev, id);
+   }
+   *out = (HANDLE)(uintptr_t)token;
+   return NPT_S_OK;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+dev_OpenSharedResource_override(void *self, HANDLE handle,
+                                const IID *iid, void **out)
+{
+   if (!out)
+      return NPT_E_INVALIDARG;
+   *out = NULL;
+   if (!iid || !handle)
+      return NPT_E_INVALIDARG;
+
+   struct npt_device *dev = npt_com_self_device(self);
+   mtx_lock(&dev->wrapper_cache.mutex);
+   struct npt_d3d11_shared_texture *shared = dev->shared_textures;
+   while (shared && shared->token != (uintptr_t)handle)
+      shared = shared->next;
+   if (shared)
+      shared->users++;
+   mtx_unlock(&dev->wrapper_cache.mutex);
+   if (!shared)
+      return NPT_E_INVALIDARG;
+
+   /* Wait for the backend before wrapping the guest-allocated id: a
+    * failed import has no host object. */
+   void *raw = NULL;
+   HRESULT hr = npt_call_ID3D11Device_OpenSharedResource(
+      npt_device_method_ring(dev), npt_com_self_id(self), handle,
+      &NPT_IID_ID3D11Texture2D, &raw);
+   if (NPT_FAILED(hr) || !raw) {
+      npt_d3d11_shared_texture_unref(dev, shared);
+      return NPT_FAILED(hr) ? hr : NPT_E_FAIL;
+   }
+   struct npt_com_base *texture = npt_com_get_or_wrap_or_release(
+      dev, &NPT_IID_ID3D11Texture2D, (uintptr_t)raw, self);
+   if (!npt_d3d11_texture_cast(texture)) {
+      if (texture)
+         npt_com_default_release(texture);
+      npt_d3d11_shared_texture_unref(dev, shared);
+      return NPT_E_OUTOFMEMORY;
+   }
+   attach_shared_texture(texture, shared); /* Transfer the open's reference. */
+   npt_d3d11_texture_set_desc((struct npt_d3d11_texture *)texture,
+                              &shared->desc);
+   const struct npt_id3d11texture2d_client_vtbl *v = (const void *)texture->lpVtbl;
+   hr = v->QueryInterface(texture, iid, out);
+   v->Release(texture);
+   return hr;
+}
+
+static void
+install_shared_texture_overrides(void)
+{
+   NPT_REGISTER_OVERRIDE(id3d11texture2d1, QueryInterface, texture2d1_QueryInterface_override);
+   NPT_REGISTER_OVERRIDE(idxgiresource, QueryInterface, resource_QueryInterface_override);
+   NPT_REGISTER_OVERRIDE(idxgiresource1, QueryInterface, resource_QueryInterface_override);
+   NPT_REGISTER_OVERRIDE(idxgiresource, GetSharedHandle, resource_GetSharedHandle_override);
+   NPT_REGISTER_OVERRIDE(idxgiresource1, GetSharedHandle, resource_GetSharedHandle_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE(OpenSharedResource, dev_OpenSharedResource_override);
+   NPT_REGISTER_OVERRIDE(id3d11texture2d, GetDevice, shared_texture_GetDevice);
+   NPT_REGISTER_OVERRIDE(id3d11texture2d1, GetDevice, shared_texture_GetDevice);
+}
+#endif
+
 void
 npt_overrides_d3d11_device_init(void)
 {
+#ifdef __WINE__
+   install_shared_texture_overrides();
+#endif
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CreateBuffer,
                                        dev_CreateBuffer_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CreateTexture1D,

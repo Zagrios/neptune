@@ -312,6 +312,22 @@ extern void (*npt_d3d11_buffer_destroy_hook)(void *buffer);
 void npt_d3d11_buffer_aux_init(struct npt_com_base *com,
                                struct npt_device *dev, uint64_t host_id);
 
+#ifdef __WINE__
+/* One allocation, with a different COM texture on each opening device.
+ * An export owns one host texture id, independent of the public wrappers.
+ * The handle is weak: only textures and in-flight opens count as users. */
+struct npt_d3d11_shared_texture {
+   struct npt_d3d11_texture_desc desc;
+   struct npt_d3d11_shared_texture *next;
+   uint32_t token;
+   uint32_t users;
+};
+
+void
+npt_d3d11_shared_texture_unref(struct npt_device *dev,
+                               struct npt_d3d11_shared_texture *shared);
+#endif
+
 /* Per-texture storage.  Cached desc + per-Map pitch bookkeeping +
  * the rename ring shared with the buffer aux. */
 struct npt_d3d11_texture_aux {
@@ -331,6 +347,9 @@ struct npt_d3d11_texture_aux {
    uint32_t last_map_row_pitch;
    uint32_t last_map_byte_size;
    struct npt_d3d_map_ring map_ring;
+#ifdef __WINE__
+   struct npt_d3d11_shared_texture *shared;
+#endif
 };
 
 void npt_d3d11_texture_aux_init(struct npt_com_base *com,
