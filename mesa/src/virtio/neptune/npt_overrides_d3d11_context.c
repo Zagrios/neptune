@@ -17,6 +17,7 @@
 #include "npt_resource.h"
 #include "npt_ring.h"
 
+#include "neptune-protocol/npt_protocol_client_id3d11device.h"
 #include "neptune-protocol/npt_protocol_client_id3d11devicecontext.h"
 #include "neptune-protocol/npt_protocol_client_id3duserdefinedannotation.h"
 
@@ -119,6 +120,11 @@ struct npt_d3d11_context_aux {
    bool rs_known;
    UINT viewport_count;
    D3D11_VIEWPORT viewports[NPT_CTX_VIEWPORTS];
+   /* 0: not asked yet, 1: immediate, 2: deferred.  Never changes. */
+   int kind;
+   /* Deferred contexts only: the device, held privately, for the buffers
+    * that carry recorded updates (ctx_record_buffer_update). */
+   void *update_device;
 };
 
 static atomic_flag npt_ctx_state_lock = ATOMIC_FLAG_INIT;
@@ -158,6 +164,8 @@ npt_ctx_aux_destroy(void *aux_raw)
    if (aux) {
       npt_ctx_unhold_views(aux->rtv, NPT_CTX_RTV_SLOTS);
       npt_ctx_unhold_views(&aux->dsv, 1);
+      if (aux->update_device)
+         npt_com_unhold(aux->update_device);
    }
    free(aux);
 }
@@ -1072,6 +1080,63 @@ ctx_Unmap_override(void *self, ID3D11Resource *pResource, UINT Subresource)
       ctx_Unmap_texture(self, t);
 }
 
+/* The device to create update buffers on when `self` is a deferred context,
+ * else NULL. */
+static void *
+ctx_deferred_update_device(void *self)
+{
+   struct npt_d3d11_context_aux *aux = ((struct npt_com_base *)self)->aux;
+   if (!aux)
+      return NULL;
+   if (!aux->kind) {
+      if (npt_id3d11devicecontext_default_GetType(self) ==
+          D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+         aux->kind = 1;
+      } else {
+         ID3D11Device *device = NULL;
+         const struct npt_id3d11devicecontext_client_vtbl *vtbl =
+            (const void *)((struct npt_com_base *)self)->lpVtbl;
+         vtbl->GetDevice(self, &device);
+         if (device) {
+            npt_com_hold(device);
+            aux->update_device = device;
+            npt_com_default_release(device);
+         }
+         aux->kind = 2;
+         npt_log("deferred context %p: buffer updates are recorded", self);
+      }
+   }
+   return aux->update_device;
+}
+
+/* RESOURCE_UPDATE has no context: the host applies it on the immediate
+ * context at once.  For a deferred context that is too early, and every
+ * draw recorded around several updates of one buffer would see only the
+ * last contents.  Put the bytes in a buffer of their own and record a copy
+ * from it, which plays back in order with the draws.  False: not recorded. */
+static bool
+ctx_record_buffer_update(void *self, void *device, ID3D11Resource *dst,
+                         uint32_t dst_offset, const void *data, uint32_t size)
+{
+   const D3D11_BUFFER_DESC desc = {
+      .ByteWidth = size,
+      .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_VERTEX_BUFFER,
+   };
+   const D3D11_SUBRESOURCE_DATA init = { .pSysMem = data };
+   const struct npt_id3d11device_client_vtbl *vtbl =
+      (const void *)((struct npt_com_base *)device)->lpVtbl;
+   ID3D11Buffer *src = NULL;
+   if (NPT_FAILED(vtbl->CreateBuffer(device, &desc, &init, &src)) || !src)
+      return false;
+   const D3D11_BOX box = { .left = 0, .top = 0, .front = 0,
+                           .right = size, .bottom = 1, .back = 1 };
+   npt_id3d11devicecontext_default_CopySubresourceRegion(
+      self, dst, 0, dst_offset, 0, 0, (ID3D11Resource *)src, 0, &box);
+   npt_com_default_release(src);
+   return true;
+}
+
 /*
  * The generator skips UpdateSubresource (pSrcData is unsized);
  * route through RESOURCE_UPDATE.  Box sizing per resource:
@@ -1196,6 +1261,15 @@ ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
               "(resource=%p sub=%u row=%u depth=%u) -- dropping update",
               pDstResource, DstSubresource, SrcRowPitch, SrcDepthPitch);
       return;
+   }
+
+   if (b && byte_size <= NPT_MAX_RESOURCE_UPDATE_BYTES) {
+      void *device = ctx_deferred_update_device(self);
+      if (device &&
+          ctx_record_buffer_update(self, device, pDstResource,
+                                   pDstBox ? pDstBox->left : 0, pSrcData,
+                                   (uint32_t)byte_size))
+         return;
    }
 
    /* npt_dispatch_resource_update logs and drops an update over
