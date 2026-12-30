@@ -73,4 +73,20 @@ bool npt_privdata_get(void *self, const GUID *guid, UINT *pDataSize,
 /* Free the copy of a wrapper being destroyed. */
 void npt_privdata_free(void *self);
 
+/* Interfaces attached with SetPrivateDataInterface.  They are guest
+ * pointers, often to objects Neptune does not wrap (an ID3DBlob), so the
+ * host cannot hold them: the guest does.
+ *
+ * Replace the interface under `guid`; NULL removes it.  false: out of
+ * memory, nothing changed. */
+bool npt_ifacedata_set(void *self, const GUID *guid, IUnknown *iface);
+
+/* true: an interface is attached under `guid`, *hr and the outputs hold
+ * the answer. */
+bool npt_ifacedata_get(void *self, const GUID *guid, UINT *pDataSize,
+                       void *pData, HRESULT *hr);
+
+/* Release the interfaces of a wrapper being destroyed. */
+void npt_ifacedata_free(void *self);
+
 #endif

@@ -24,6 +24,7 @@ npt_common_src = files(
   'npt_overrides_d3d11_context.c',
   'npt_overrides_d3d11_device.c',
   'npt_overrides_d3d11_fence.c',
+  'npt_overrides_d3d11_privdata.c',
   'npt_overrides_d3d11_query.c',
   'npt_overrides_d3d11_texture.c',
   'npt_overrides_d3d11_view.c',
