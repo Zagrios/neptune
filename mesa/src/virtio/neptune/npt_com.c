@@ -427,6 +427,7 @@ npt_com_destroy(struct npt_com_base *com)
       com->base.private_instance_ring = false;
    }
    npt_privdata_free(com);
+   npt_ifacedata_free(com);
    if (com->aux_destroy)
       com->aux_destroy(com->aux);
    atomic_fetch_sub_explicit(&com->base.priv_ref, 1, memory_order_relaxed);
@@ -826,6 +827,7 @@ npt_com_query_interface_host(void *self, const GUID *riid, void **ppvObject)
       wrapper = npt_com_get_or_wrap_or_release(dev, riid, guest_id, com);
       if (!wrapper)
          return NPT_E_OUTOFMEMORY;
+      wrapper->base.qi_alias = true;
    }
 
    struct npt_com_qi_memo_entry *fresh = malloc(sizeof(*fresh));
@@ -908,6 +910,7 @@ npt_com_init_impl(void)
    npt_overrides_dxgi_adapter_init();
    npt_overrides_d3d11_fence_init();
    npt_overrides_d3d11_query_init();
+   npt_overrides_d3d11_privdata_init();
 
    npt_overrides_d3d12_device_init();
    npt_overrides_d3d12_resource_init();

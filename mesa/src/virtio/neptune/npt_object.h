@@ -11,6 +11,7 @@
 struct npt_device;
 struct npt_com_base;
 struct npt_privdata_entry;
+struct npt_ifacedata_entry;
 struct npt_ring;
 
 /*
@@ -68,6 +69,13 @@ struct npt_object {
    /* That copy, under the device's privdata lock; freed with the wrapper
     * (npt_privdata_free). */
    struct npt_privdata_entry *privdata;
+   /* Made by npt_com_query_interface_host: `parent` is another wrapper of
+    * the same host object, not its owner. */
+   bool qi_alias;
+   /* Interfaces the app attached with SetPrivateDataInterface, each with a
+    * reference, under the device's privdata lock; released with the
+    * wrapper.  Kept on the wrapper aliases lead to. */
+   struct npt_ifacedata_entry *ifacedata;
 };
 
 static inline void
@@ -88,6 +96,8 @@ npt_object_init(struct npt_object *obj, uint64_t host_id,
    obj->private_instance_ring = false;
    obj->privdata_sole = false;
    obj->privdata = NULL;
+   obj->qi_alias = false;
+   obj->ifacedata = NULL;
    atomic_store_explicit(&obj->order_ring_id, 0, memory_order_relaxed);
 }
 

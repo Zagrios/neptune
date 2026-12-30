@@ -199,3 +199,108 @@ npt_privdata_free(void *self)
       free(entry);
    }
 }
+
+struct npt_ifacedata_entry {
+   struct npt_ifacedata_entry *next;
+   GUID guid;
+   IUnknown *iface;
+};
+
+/* Private data belongs to the object, whichever of its interfaces it is
+ * set or read through. */
+static struct npt_com_base *
+npt_ifacedata_owner(struct npt_com_base *com)
+{
+   while (com->base.qi_alias && com->base.parent)
+      com = com->base.parent;
+   return com;
+}
+
+static struct npt_ifacedata_entry **
+npt_ifacedata_find_locked(struct npt_com_base *com, const GUID *guid)
+{
+   struct npt_ifacedata_entry **link = &com->base.ifacedata;
+   while (*link && !npt_guid_equal(&(*link)->guid, guid))
+      link = &(*link)->next;
+   return link;
+}
+
+bool
+npt_ifacedata_set(void *self, const GUID *guid, IUnknown *iface)
+{
+   struct npt_com_base *com = npt_ifacedata_owner(self);
+   struct npt_privdata *pd = npt_privdata_of(com);
+   if (!pd)
+      return false;
+
+   struct npt_ifacedata_entry *entry = NULL;
+   if (iface) {
+      entry = malloc(sizeof(*entry));
+      if (!entry)
+         return false;
+      entry->guid = *guid;
+      entry->iface = iface;
+      iface->lpVtbl->AddRef(iface);
+   }
+
+   AcquireSRWLockExclusive(&pd->lock);
+   struct npt_ifacedata_entry **link = npt_ifacedata_find_locked(com, guid);
+   struct npt_ifacedata_entry *old = *link;
+   if (old)
+      *link = old->next;
+   if (entry) {
+      entry->next = com->base.ifacedata;
+      com->base.ifacedata = entry;
+   }
+   ReleaseSRWLockExclusive(&pd->lock);
+
+   /* Outside the lock: the last Release runs the app's destructor. */
+   if (old) {
+      old->iface->lpVtbl->Release(old->iface);
+      free(old);
+   }
+   return true;
+}
+
+bool
+npt_ifacedata_get(void *self, const GUID *guid, UINT *pDataSize,
+                  void *pData, HRESULT *hr)
+{
+   struct npt_com_base *com = npt_ifacedata_owner(self);
+   struct npt_privdata *pd = npt_privdata_of(com);
+   if (!pd || !guid || !pDataSize)
+      return false;
+
+   AcquireSRWLockShared(&pd->lock);
+   const struct npt_ifacedata_entry *entry =
+      *npt_ifacedata_find_locked(com, guid);
+   if (entry) {
+      IUnknown *iface = entry->iface;
+      if (!pData) {
+         *hr = NPT_S_OK;
+      } else if (*pDataSize < sizeof(iface)) {
+         *hr = NPT_DXGI_ERROR_MORE_DATA;
+      } else {
+         /* Under the lock, so a concurrent Set cannot drop the last
+          * reference first. */
+         iface->lpVtbl->AddRef(iface);
+         memcpy(pData, &iface, sizeof(iface));
+         *hr = NPT_S_OK;
+      }
+      *pDataSize = sizeof(iface);
+   }
+   ReleaseSRWLockShared(&pd->lock);
+   return entry != NULL;
+}
+
+void
+npt_ifacedata_free(void *self)
+{
+   struct npt_com_base *com = self;
+   while (com->base.ifacedata) {
+      struct npt_ifacedata_entry *entry = com->base.ifacedata;
+      com->base.ifacedata = entry->next;
+      entry->iface->lpVtbl->Release(entry->iface);
+      free(entry);
+   }
+}

@@ -117,6 +117,12 @@ npt_privdata_free(void *self)
 }
 
 void
+npt_ifacedata_free(void *self)
+{
+   EXPECT(!((struct npt_com_base *)self)->base.ifacedata);
+}
+
+void
 npt_device_release(void)
 {
    abort();
