@@ -1346,6 +1346,72 @@ ctx_OMGetRenderTargets_override(void *self, UINT NumViews,
    ctx_confirm_host_view((void **)depth, &NPT_IID_ID3D11DepthStencilView);
 }
 
+/* The same for the other state queries which return one object: with
+ * nothing set, D3D11 returns NULL.  Halo: Combat Evolved (MCC) calls
+ * GetDesc on the blend state OMGetBlendState returns, which on a reserved
+ * id is fatal to the context. */
+static void NPT_STDMETHODCALLTYPE
+ctx_OMGetBlendState_override(void *self, ID3D11BlendState **state,
+                             FLOAT BlendFactor[4], UINT *pSampleMask)
+{
+   npt_id3d11devicecontext_default_OMGetBlendState(self, state, BlendFactor,
+                                                   pSampleMask);
+   ctx_confirm_host_view((void **)state, &NPT_IID_ID3D11BlendState);
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx_OMGetDepthStencilState_override(void *self, ID3D11DepthStencilState **state, UINT *pStencilRef)
+{
+   npt_id3d11devicecontext_default_OMGetDepthStencilState(self, state, pStencilRef);
+   ctx_confirm_host_view((void **)state, &NPT_IID_ID3D11DepthStencilState);
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx_RSGetState_override(void *self, ID3D11RasterizerState **state)
+{
+   npt_id3d11devicecontext_default_RSGetState(self, state);
+   ctx_confirm_host_view((void **)state, &NPT_IID_ID3D11RasterizerState);
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx_IAGetInputLayout_override(void *self, ID3D11InputLayout **layout)
+{
+   npt_id3d11devicecontext_default_IAGetInputLayout(self, layout);
+   ctx_confirm_host_view((void **)layout, &NPT_IID_ID3D11InputLayout);
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx_IAGetIndexBuffer_override(void *self, ID3D11Buffer **buffer, DXGI_FORMAT *Format, UINT *Offset)
+{
+   npt_id3d11devicecontext_default_IAGetIndexBuffer(self, buffer, Format, Offset);
+   ctx_confirm_host_view((void **)buffer, &NPT_IID_ID3D11Buffer);
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx_GetPredication_override(void *self, ID3D11Predicate **predicate, BOOL *pPredicateValue)
+{
+   npt_id3d11devicecontext_default_GetPredication(self, predicate, pPredicateValue);
+   ctx_confirm_host_view((void **)predicate, &NPT_IID_ID3D11Predicate);
+}
+
+#define NPT_CTX_GET_SHADER(stage, type)                                      \
+static void NPT_STDMETHODCALLTYPE                                            \
+ctx_##stage##GetShader_override(void *self, type **shader,                   \
+                                ID3D11ClassInstance **ppClassInstances,      \
+                                UINT *pNumClassInstances)                    \
+{                                                                            \
+   npt_id3d11devicecontext_default_##stage##GetShader(                       \
+      self, shader, ppClassInstances, pNumClassInstances);                   \
+   ctx_confirm_host_view((void **)shader, &NPT_IID_##type);                \
+}
+NPT_CTX_GET_SHADER(PS, ID3D11PixelShader)
+NPT_CTX_GET_SHADER(VS, ID3D11VertexShader)
+NPT_CTX_GET_SHADER(GS, ID3D11GeometryShader)
+NPT_CTX_GET_SHADER(HS, ID3D11HullShader)
+NPT_CTX_GET_SHADER(DS, ID3D11DomainShader)
+NPT_CTX_GET_SHADER(CS, ID3D11ComputeShader)
+#undef NPT_CTX_GET_SHADER
+
 /*
  * Obelisk: ID3DUserDefinedAnnotation answered in the guest.  BeginEvent,
  * EndEvent and GetStatus return a value, so each was a host round trip
@@ -1413,6 +1479,18 @@ npt_overrides_d3d11_context_init(void)
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(GetData, ctx_GetData_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(OMGetRenderTargets,
                                              ctx_OMGetRenderTargets_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(OMGetBlendState, ctx_OMGetBlendState_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(OMGetDepthStencilState, ctx_OMGetDepthStencilState_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(RSGetState, ctx_RSGetState_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(IAGetInputLayout, ctx_IAGetInputLayout_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(IAGetIndexBuffer, ctx_IAGetIndexBuffer_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(GetPredication, ctx_GetPredication_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(PSGetShader, ctx_PSGetShader_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(VSGetShader, ctx_VSGetShader_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(GSGetShader, ctx_GSGetShader_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(HSGetShader, ctx_HSGetShader_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(DSGetShader, ctx_DSGetShader_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(CSGetShader, ctx_CSGetShader_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(OMSetRenderTargets, ctx_OMSetRenderTargets_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(OMSetRenderTargetsAndUnorderedAccessViews,
                                              ctx_OMSetRenderTargetsAndUnorderedAccessViews_override);
