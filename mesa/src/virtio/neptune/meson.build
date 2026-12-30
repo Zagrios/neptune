@@ -33,6 +33,7 @@ npt_common_src = files(
   'npt_overrides_d3d12_queue.c',
   'npt_overrides_d3d12_resource.c',
   'npt_overrides_dxgi_adapter.c',
+  'npt_overrides_dxgi_device.c',
   'npt_overrides_dxgi_factory.c',
   'npt_overrides_dxgi_factorymedia.c',
   'npt_overrides_dxgi_output.c',

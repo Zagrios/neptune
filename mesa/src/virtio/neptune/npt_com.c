@@ -906,6 +906,7 @@ npt_com_init_impl(void)
    npt_overrides_dxgi_factory_init();
    npt_overrides_dxgi_factorymedia_init();
    npt_overrides_dxgi_adapter_init();
+   npt_overrides_dxgi_device_init();
    npt_overrides_d3d11_fence_init();
    npt_overrides_d3d11_query_init();
 
