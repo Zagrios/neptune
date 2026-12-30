@@ -815,12 +815,51 @@ install_shared_texture_overrides(void)
 }
 #endif
 
+/* The create is async, so a failure on the host still hands the caller a
+ * layout, and every IASetInputLayout with it is dropped: the draw then runs
+ * with whatever layout was bound before.  Two cases have to be settled here.
+ *
+ * No descriptor array fails on Windows, where the caller sees the error.
+ *
+ * An array of zero elements is valid: a shader that only reads SV_VertexID
+ * needs none (Halo 2 Anniversary's full-screen passes).  On the wire it is
+ * the same as no array, which the host rejects.  Send one element with a
+ * semantic no shader has instead; the host skips elements the shader does
+ * not read, which leaves the empty layout that was asked for. */
+static HRESULT NPT_STDMETHODCALLTYPE
+dev_CreateInputLayout_override(void *self,
+                               const D3D11_INPUT_ELEMENT_DESC *descs,
+                               UINT count, const void *bytecode,
+                               SIZE_T bytecode_size,
+                               ID3D11InputLayout **layout)
+{
+   static const D3D11_INPUT_ELEMENT_DESC unused = {
+      .SemanticName = (const CHAR *)"NPT_UNUSED",
+      .Format = DXGI_FORMAT_R32_FLOAT,
+      .InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA,
+   };
+
+   if (!descs || !bytecode) {
+      if (layout)
+         *layout = NULL;
+      return NPT_E_INVALIDARG;
+   }
+   if (count == 0) {
+      descs = &unused;
+      count = 1;
+   }
+   return npt_id3d11device_default_CreateInputLayout(
+      self, descs, count, bytecode, bytecode_size, layout);
+}
+
 void
 npt_overrides_d3d11_device_init(void)
 {
 #ifdef __WINE__
    install_shared_texture_overrides();
 #endif
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CreateInputLayout,
+                                       dev_CreateInputLayout_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CreateBuffer,
                                        dev_CreateBuffer_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CreateTexture1D,
