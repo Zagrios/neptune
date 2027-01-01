@@ -226,7 +226,10 @@ npt_tls_wait_ring_seqno(struct npt_device *dev, uint64_t ring_id,
       if (ring && ring->id == ring_id) {
          npt_ring_wait_seqno(ring, seqno);
          mtx_unlock(&tr->mutex);
-         break;
+         /* Ring IDs share one device-wide allocator. A TLS match
+          * cannot also be an instance ring. */
+         mtx_unlock(&dev->tls_rings_mutex);
+         return;
       }
       mtx_unlock(&tr->mutex);
    }
