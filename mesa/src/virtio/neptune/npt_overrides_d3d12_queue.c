@@ -23,6 +23,8 @@
 #include "npt_tls.h"
 #include "npt_overrides.h"
 
+#include "neptune-protocol/npt_protocol_client_id3d12devicechild.h"
+#include "neptune-protocol/npt_protocol_client_id3d12device.h"
 #include "neptune-protocol/npt_protocol_client_id3d12commandqueue.h"
 #include "neptune-protocol/npt_protocol_guest_id3d12commandqueue.h"
 #include "neptune-protocol/npt_protocol_defs.h"
@@ -139,6 +141,26 @@ queue12_GetTimestampFrequency_override(void *self, UINT64 *pFrequency)
    return hr;
 }
 
+/* A directly created queue holds its creator via parent coupling.
+ * Query the creator's actual vtable to preserve version checks and AddRef.
+ * Leave other interface families and unparented queues to the host. */
+static HRESULT NPT_STDMETHODCALLTYPE
+queue12_GetDevice_override(void *self, const IID *riid, void **out)
+{
+   if (!self || !riid || !out)
+      return NPT_E_POINTER;
+   *out = NULL;
+   struct npt_com_base *queue = self;
+   struct npt_com_base *owner = queue->base.parent;
+   if (owner && owner->base.device == queue->base.device &&
+       npt_com_chain_tier(owner->chain, &NPT_IID_ID3D12Device) == 0 &&
+       npt_com_chain_tier(owner->chain, riid) >= 0) {
+      const struct npt_id3d12device_client_vtbl *v = (const void *)owner->lpVtbl;
+      return v->QueryInterface(owner, riid, out);
+   }
+   return npt_id3d12devicechild_default_GetDevice(self, riid, out);
+}
+
 static const GUID *const queue12_tiers[] = {
    &NPT_IID_ID3D12CommandQueue, NULL,
 };
@@ -146,6 +168,7 @@ static const GUID *const queue12_tiers[] = {
 void
 npt_overrides_d3d12_queue_init(void)
 {
+   NPT_REGISTER_OVERRIDE(id3d12commandqueue, GetDevice, queue12_GetDevice_override);
    NPT_REGISTER_OVERRIDE(id3d12commandqueue, GetTimestampFrequency,
                          queue12_GetTimestampFrequency_override);
    NPT_REGISTER_OVERRIDE(id3d12commandqueue, ExecuteCommandLists,
