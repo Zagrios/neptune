@@ -400,6 +400,102 @@ dev12_footprint_outputs_invalid(UINT NumSubresources,
       *pTotalBytes = UINT64_MAX;
 }
 
+/* Cache single-subresource layouts per device. Compare fields, not padding. */
+struct dev12_footprint_entry {
+   D3D12_RESOURCE_DESC desc;
+   UINT first;
+   UINT64 base;
+   D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
+   UINT rows;
+   UINT64 size, total;
+};
+
+struct dev12_footprint_cache {
+   atomic_bool busy;
+   struct dev12_footprint_entry slots[128];
+};
+
+static void
+dev12_footprint_destroy(void *ptr)
+{
+   free(ptr);
+}
+
+static void
+dev12_footprint_init(struct npt_com_base *com, struct npt_device *dev, uint64_t id)
+{
+   (void)dev;
+   (void)id;
+   struct dev12_footprint_cache *cache = com->aux;
+   atomic_init(&cache->busy, false);
+   com->aux_destroy = dev12_footprint_destroy;
+}
+
+static bool
+dev12_footprint_equal(const D3D12_RESOURCE_DESC *a, const D3D12_RESOURCE_DESC *b)
+{
+   return a->Dimension == b->Dimension && a->Alignment == b->Alignment &&
+          a->Width == b->Width && a->Height == b->Height &&
+          a->DepthOrArraySize == b->DepthOrArraySize &&
+          a->MipLevels == b->MipLevels && a->Format == b->Format &&
+          a->SampleDesc.Count == b->SampleDesc.Count &&
+          a->SampleDesc.Quality == b->SampleDesc.Quality &&
+          a->Layout == b->Layout && a->Flags == b->Flags;
+}
+
+static bool
+dev12_footprint_query(void *self, const D3D12_RESOURCE_DESC *d, UINT first, UINT count,
+           UINT64 base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layout,
+           UINT *rows, UINT64 *size, UINT64 *total)
+{
+   if (count != 1)
+      return false;
+   struct dev12_footprint_cache *c = npt_com_family_aux(self, dev12_footprint_destroy);
+   const struct npt_device *dev = npt_com_self_device(self);
+   if (!c || !d || !dev || !dev->renderer || npt_renderer_is_lost(dev->renderer))
+      return false;
+
+   /* Contention goes through the original implementation. Never wait under lock. */
+   if (atomic_exchange_explicit(&c->busy, true, memory_order_acquire))
+      return false;
+   struct dev12_footprint_entry value = {0};
+   uint64_t key = d->Width ^ ((uint64_t)d->Height << 17) ^
+                  ((uint64_t)d->Format << 34) ^ ((uint64_t)first << 48) ^
+                  base ^ ((uint64_t)d->MipLevels << 24) ^ d->Flags;
+   unsigned index = (unsigned)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 57);
+   struct dev12_footprint_entry *slot = &c->slots[index];
+   bool hit = slot->total && first == slot->first &&
+              base == slot->base && dev12_footprint_equal(d, &slot->desc);
+   if (hit)
+      value = *slot;
+   atomic_store_explicit(&c->busy, false, memory_order_release);
+
+   if (!hit) {
+      value.desc = *d;
+      value.first = first;
+      value.base = base;
+      npt_call_ID3D12Device_GetCopyableFootprints(
+         npt_com_self_ring(self), npt_com_self_id(self), d, first, 1, base,
+         &value.layout, &value.rows, &value.size, &value.total);
+      if (!value.total && !value.rows && !value.size && !value.layout.Footprint.RowPitch) {
+         dev12_footprint_outputs_invalid(1, layout, rows, size, total);
+         return true;
+      }
+      if (value.total && value.total != UINT64_MAX && value.rows &&
+          value.size && value.layout.Footprint.RowPitch &&
+          !npt_renderer_is_lost(dev->renderer) &&
+          !atomic_exchange_explicit(&c->busy, true, memory_order_acquire)) {
+         *slot = value;
+         atomic_store_explicit(&c->busy, false, memory_order_release);
+      }
+   }
+   if (layout) *layout = value.layout;
+   if (rows) *rows = value.rows;
+   if (size) *size = value.size;
+   if (total) *total = value.total;
+   return true;
+}
+
 static void NPT_STDMETHODCALLTYPE
 dev12_GetCopyableFootprints_override(void *self,
                                      const D3D12_RESOURCE_DESC *pResourceDesc,
@@ -411,6 +507,10 @@ dev12_GetCopyableFootprints_override(void *self,
                                      UINT64 *pRowSizeInBytes,
                                      UINT64 *pTotalBytes)
 {
+   if (dev12_footprint_query(self, pResourceDesc, FirstSubresource, NumSubresources,
+                  BaseOffset, pLayouts, pNumRows, pRowSizeInBytes, pTotalBytes))
+      return;
+
    struct dev12_footprint_outputs out;
    if (!dev12_footprint_outputs_init(&out, NumSubresources, pLayouts, pNumRows,
                                      pRowSizeInBytes, pTotalBytes)) {
@@ -1119,6 +1219,7 @@ npt_overrides_d3d12_device_init(void)
                                        dev12_CreateCommandQueue1_override);
 
    static const struct npt_com_chain device12_chain = { device12_tiers, 14 };
+   npt_com_register_family(device12_tiers, sizeof(struct dev12_footprint_cache), dev12_footprint_init);
    npt_com_register_chain(&device12_chain);
    static const struct npt_com_chain pipelinelibrary12_chain = {
       pipelinelibrary12_tiers, 1,
